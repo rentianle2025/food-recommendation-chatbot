@@ -1,0 +1,32 @@
+@import "tailwindcss";
+
+/* 可爱食欲风：暖色变量 */
+:root {
+  --bg-cream: #fffbf5;
+  --bg-card: rgba(255, 253, 248, 0.92);
+  --primary: #e85d2c;
+  --primary-soft: #f97316;
+  --primary-light: #fed7aa;
+  --accent: #f59e0b;
+  --warm-ink: #5c4033;
+  --warm-muted: #8b6914;
+  --border-soft: rgba(251, 146, 60, 0.25);
+  --shadow-soft: 0 4px 20px rgba(249, 115, 22, 0.08);
+}
+
+/* 全屏背景：食材感、柔和 */
+.app-bg {
+  background-color: var(--bg-cream);
+  background-image:
+    linear-gradient(135deg, rgba(254, 243, 199, 0.6) 0%, transparent 50%),
+    linear-gradient(225deg, rgba(254, 215, 170, 0.4) 0%, transparent 50%),
+    url("https://images.unsplash.com/photo-1540420773420-3366772f4994?w=1920&q=80");
+  background-size: cover;
+  background-position: center;
+  background-attachment: fixed;
+}
+
+/* 确保 Markdown 中的 **加粗** 正确显示 */
+.markdown-content strong {
+  font-weight: 700;
+}
