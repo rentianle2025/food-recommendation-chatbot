@@ -10,6 +10,7 @@ from typing import List, Dict, Optional, Any
 from .ollama_client import OllamaClient
 from .vector_db_service import get_vector_db_service
 from ..core.config import settings
+from ..models.conversation import ParsedUserIntent
 
 logger = logging.getLogger(__name__)
 
@@ -142,26 +143,40 @@ class RAGService:
             max_tokens=max_tokens,
         )
 
-    def parse_user_answers(self, user_message: str, context_dict: Dict[str, Any]) -> Dict[str, Any]:
+    def parse_user_answers(self, user_message: str, context_dict: Dict[str, Any], system_question: Optional[str] = None) -> ParsedUserIntent:
         """
         用 LLM 从用户消息中解析：人数、几菜几汤、忌口、偏好。
         只返回本条消息中明确提到的字段；偏好可适当扩充（如川菜→重辣、重油）。
+        
+        Args:
+            user_message: 用户消息
+            context_dict: 当前对话上下文
+            system_question: 系统刚才问的问题（可选），用于帮助 LLM 理解用户回答的上下文
         """
         try:
             ctx_str = json.dumps(context_dict, ensure_ascii=False)
+            
+            # 如果有系统提问，加入到 prompt 中
+            system_context = ""
+            if system_question:
+                system_context = f"\n系统刚才问：{system_question}\n请结合系统的问题来理解用户的回答。例如，如果系统问的是忌口，用户回答「没有」，则理解为没有忌口。"
+                logger.debug("使用系统提问上下文: %s", system_question[:100] if len(system_question) > 100 else system_question)
+            
             prompt = f"""从用户消息中提取以下信息，只输出用户在本条消息中明确提到的字段的 JSON，不要编造。
 字段说明：
 - people_count: 用餐人数，整数
 - dish_count: 菜的数量，整数
 - soup_count: 汤的数量，整数（没有汤则为 0）
-- avoid_foods: 忌口列表；用户说「没有」「无忌口」时输出空数组 []
-- preferences: 口味/菜系偏好列表，可适当扩充（如川菜→川菜、重辣、重油）
+- avoid_foods: 用户回答有忌口或不想吃时，输出忌口列表，必须是字符串数组。
+- preferences: 用户回答有口味/菜系偏好时，输出偏好列表，必须是字符串数组。
+- no_preferences: 当用户回答没有口味/菜系偏好时，输出 True。
+- no_avoid_foods: 当用户回答没有忌口时，输出 True。
+
+重要：所有字符串必须用双引号括起来，确保输出的是有效的 JSON 格式。
 
 只输出一个 JSON 对象，不要其他文字。未提到的字段不要出现在 JSON 里。
-
+{system_context}
 用户消息：{user_message}
-
-当前已知：{ctx_str}
 """
             resp = self.ollama_client.chat_completion(
                 messages=[{"role": "user", "content": prompt}],
@@ -176,9 +191,13 @@ class RAGService:
                 end = content.rfind("}")
                 if end > start:
                     content = content[start : end + 1]
-            out = json.loads(content)
-            logger.info("LLM 解析用户意图: 用户消息=%r -> %s", user_message, json.dumps(out, ensure_ascii=False))
-            return out
+            raw_dict = json.loads(content)
+            logger.info("LLM 解析用户意图: 用户消息=%r -> %s", user_message, json.dumps(raw_dict, ensure_ascii=False))
+            
+            # 转换为 ParsedUserIntent 对象
+            parsed_intent = ParsedUserIntent.from_dict(raw_dict)
+            return parsed_intent
+            
         except json.JSONDecodeError as e:
             logger.warning("LLM 返回的 JSON 解析失败: %s，原始内容: %r", e, content[:200] if 'content' in locals() else 'N/A')
             return {}
@@ -188,7 +207,69 @@ class RAGService:
                 logger.error("解析用户意图失败: Ollama 服务返回 502，请检查：1) ollama serve 是否运行 2) 模型是否已加载（ollama pull %s）", getattr(self.ollama_client, 'model', 'unknown'))
             else:
                 logger.error("解析用户意图失败: %s", err_msg)
-            return {}
+            return ParsedUserIntent()
+
+    def analyze_preferences(self, preferences: List[str]) -> Dict[str, List[str]]:
+        """
+        分析用户偏好，分离具体菜名和模糊偏好。
+        
+        Args:
+            preferences: 用户偏好列表，如 ["西红柿炒鸡蛋", "川菜", "清淡"]
+            
+        Returns:
+            包含 specific_dishes 和 vague_preferences 的字典
+        """
+        if not preferences:
+            return {"specific_dishes": [], "vague_preferences": []}
+        
+        try:
+            prefs_text = "、".join(preferences)
+            prompt = f"""分析用户偏好，将具体菜名和模糊偏好分开。
+用户偏好：{prefs_text}
+
+请输出 JSON 格式：
+{{
+    "specific_dishes": ["具体的菜名列表，如：西红柿炒鸡蛋、宫保鸡丁"],
+    "vague_preferences": ["模糊的偏好描述，如：川菜、清淡、下饭菜、重辣"]
+}}
+
+规则：
+- specific_dishes: 必须是具体的菜名（如"西红柿炒鸡蛋"、"宫保鸡丁"、"麻婆豆腐"）
+- vague_preferences: 是口味、菜系、风格等模糊描述（如"川菜"、"清淡"、"下饭菜"、"重辣"、"重油"）
+- 如果某个词既是菜名又是偏好描述，优先归入 specific_dishes
+- 只输出 JSON，不要其他文字
+"""
+            resp = self.ollama_client.chat_completion(
+                messages=[{"role": "user", "content": prompt}],
+                temperature=0.1,
+                max_tokens=300,
+            )
+            content = (resp.choices[0].message.content or "").strip()
+            if "```" in content:
+                content = re.sub(r"```(?:json)?\s*", "", content).replace("```", "").strip()
+            start = content.find("{")
+            if start >= 0:
+                end = content.rfind("}")
+                if end > start:
+                    content = content[start : end + 1]
+            
+            result = json.loads(content)
+            specific_dishes = result.get("specific_dishes", []) or []
+            vague_preferences = result.get("vague_preferences", []) or []
+            
+            logger.info("偏好分析结果: 具体菜名=%s, 模糊偏好=%s", specific_dishes, vague_preferences)
+            return {
+                "specific_dishes": specific_dishes if isinstance(specific_dishes, list) else [],
+                "vague_preferences": vague_preferences if isinstance(vague_preferences, list) else [],
+            }
+        except json.JSONDecodeError as e:
+            logger.warning("偏好分析 JSON 解析失败: %s，原始内容: %r", e, content[:200] if 'content' in locals() else 'N/A')
+            # 回退：将所有偏好都当作模糊偏好
+            return {"specific_dishes": [], "vague_preferences": preferences}
+        except Exception as e:
+            logger.error("偏好分析失败: %s", e)
+            # 回退：将所有偏好都当作模糊偏好
+            return {"specific_dishes": [], "vague_preferences": preferences}
 
 rag_service = RAGService()
 

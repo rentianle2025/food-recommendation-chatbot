@@ -18,8 +18,8 @@ function App() {
   ]);
 
   return (
-    <div className="app-bg min-h-screen flex flex-col text-[var(--warm-ink)]">
-      <div className="relative z-10 flex-grow flex flex-col w-full min-h-0">
+    <div className="app-bg h-screen flex flex-col text-[var(--warm-ink)] overflow-hidden">
+      <div className="relative z-10 flex-1 flex flex-col w-full min-h-0 overflow-hidden">
         {/* 简洁标题 + 导航 */}
         <header className="shrink-0 pt-6 pb-4 px-4">
           <div className="max-w-2xl mx-auto flex flex-col items-center gap-4">
@@ -50,7 +50,7 @@ function App() {
           </div>
         </header>
 
-        <main className="flex-grow min-h-0 w-full max-w-5xl mx-auto px-4 pb-6">
+        <main className="flex-1 min-h-0 w-full max-w-5xl mx-auto px-4 pb-6 overflow-hidden">
           {activeTab === 'chat' ? (
             <ChatWindow messages={messages} setMessages={setMessages} />
           ) : (

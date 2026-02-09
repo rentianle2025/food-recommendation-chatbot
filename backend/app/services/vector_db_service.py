@@ -6,6 +6,13 @@ from chromadb.config import Settings
 from typing import List, Dict, Optional, Any
 import logging
 
+# 在模块级别显式导入 sentence_transformers，确保 ChromaDB 可以找到它
+try:
+    import sentence_transformers  # type: ignore
+    _SENTENCE_TRANSFORMERS_AVAILABLE = True
+except ImportError:
+    _SENTENCE_TRANSFORMERS_AVAILABLE = False  # 如果未安装，设为 False
+
 from ..core.config import settings
 
 logger = logging.getLogger(__name__)
@@ -14,26 +21,46 @@ logger = logging.getLogger(__name__)
 def _find_local_model_path(model_name: str) -> Optional[str]:
     """
     查找本地缓存的模型路径。
+    优先从项目目录 backend/models/ 查找，如果不存在则从 ~/.cache/huggingface/hub 查找。
     返回实际的模型目录路径（包含所有模型文件的目录），如果未找到则返回 None。
     """
     import os
     
-    cache_dir = os.path.expanduser("~/.cache/huggingface/hub")
     model_cache_name = model_name.replace("/", "--")  # BAAI/bge-small-zh-v1.5 -> BAAI--bge-small-zh-v1.5
+    
+    # 1. 优先检查项目目录 backend/models/<model_name>/
+    # 获取 backend 目录的绝对路径
+    current_file = os.path.abspath(__file__)  # vector_db_service.py 的路径
+    backend_dir = os.path.dirname(os.path.dirname(os.path.dirname(current_file)))  # 回到 backend 目录
+    project_model_dir = os.path.join(backend_dir, "models", model_cache_name)
+    
+    if os.path.exists(project_model_dir):
+        # 检查是否是直接的模型目录（包含 modules.json 等文件）
+        if os.path.exists(os.path.join(project_model_dir, "modules.json")):
+            logger.info("在项目目录找到模型: %s", project_model_dir)
+            return project_model_dir
+        # 或者检查是否有 snapshots 子目录（兼容 Hugging Face 缓存结构）
+        snapshots_dir = os.path.join(project_model_dir, "snapshots")
+        if os.path.exists(snapshots_dir):
+            snapshots = [d for d in os.listdir(snapshots_dir) if os.path.isdir(os.path.join(snapshots_dir, d))]
+            if snapshots:
+                model_path = os.path.join(snapshots_dir, snapshots[0])
+                logger.info("在项目目录找到模型: %s", model_path)
+                return model_path
+    
+    # 2. 如果项目目录没有，检查 ~/.cache/huggingface/hub（作为备选）
+    cache_dir = os.path.expanduser("~/.cache/huggingface/hub")
     model_cache_base = os.path.join(cache_dir, f"models--{model_cache_name}")
     
-    if not os.path.exists(model_cache_base):
-        return None
-    
-    # Hugging Face 缓存结构：models--BAAI--bge-small-zh-v1.5/snapshots/<hash>/
-    # 需要找到 snapshots 目录下的实际模型目录
-    snapshots_dir = os.path.join(model_cache_base, "snapshots")
-    if os.path.exists(snapshots_dir):
-        # 通常只有一个快照目录
-        snapshots = [d for d in os.listdir(snapshots_dir) if os.path.isdir(os.path.join(snapshots_dir, d))]
-        if snapshots:
-            model_path = os.path.join(snapshots_dir, snapshots[0])
-            return model_path
+    if os.path.exists(model_cache_base):
+        # Hugging Face 缓存结构：models--BAAI--bge-small-zh-v1.5/snapshots/<hash>/
+        snapshots_dir = os.path.join(model_cache_base, "snapshots")
+        if os.path.exists(snapshots_dir):
+            snapshots = [d for d in os.listdir(snapshots_dir) if os.path.isdir(os.path.join(snapshots_dir, d))]
+            if snapshots:
+                model_path = os.path.join(snapshots_dir, snapshots[0])
+                logger.info("在 ~/.cache 找到模型: %s（建议复制到项目目录 backend/models/）", model_path)
+                return model_path
     
     return None
 
@@ -112,6 +139,16 @@ def _get_embedding_function():  # type: () -> Any
     
     try:
         import os
+        
+        # 检查 sentence_transformers 是否可用（已在模块级别导入）
+        if not _SENTENCE_TRANSFORMERS_AVAILABLE:
+            logger.error("sentence_transformers 未安装，请运行: pip install sentence-transformers")
+            return None
+        
+        # 再次导入以确保在 sys.modules 中
+        import sentence_transformers  # type: ignore
+        logger.debug("sentence_transformers 已导入: %s", getattr(sentence_transformers, '__version__', 'unknown'))
+        
         from chromadb.utils import embedding_functions
         
         # 设置环境变量，强制只使用本地文件，禁止访问 Hugging Face
@@ -528,6 +565,170 @@ class VectorDBService:
             if len(filtered) >= n_results:
                 break
         return filtered
+
+    def search_recipes_by_names(
+        self,
+        dish_names: List[str],
+        avoid_keywords: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        """
+        根据具体菜名精确查询菜谱。
+        
+        Args:
+            dish_names: 具体菜名列表，如 ["西红柿炒鸡蛋", "宫保鸡丁"]
+            avoid_keywords: 忌口关键词列表
+            
+        Returns:
+            匹配的菜谱列表
+        """
+        if not dish_names:
+            return []
+        
+        avoid = [k.strip().lower() for k in (avoid_keywords or []) if k and str(k).strip()]
+        primary = self.get_collection()
+        all_recipes = primary.get(include=["metadatas"])
+        
+        matched = []
+        seen_names = set()
+        seen_ids = set()
+        
+        ids_list = all_recipes.get("ids", [])
+        metadatas_list = all_recipes.get("metadatas", [])
+        
+        for recipe_id, metadata in zip(ids_list, metadatas_list):
+            raw = _parse_raw_json(metadata)
+            name = raw.get("name") or metadata.get("name", "")
+            if not name:
+                continue
+            
+            name_lower = name.lower()
+            # 检查是否匹配任何菜名（支持部分匹配）
+            matched_name = None
+            for dish_name in dish_names:
+                dish_lower = dish_name.lower().strip()
+                # 精确匹配或包含匹配
+                if dish_lower == name_lower or dish_lower in name_lower or name_lower in dish_lower:
+                    matched_name = dish_name
+                    break
+            
+            if not matched_name:
+                continue
+            
+            # 去重（按ID和名称）
+            if recipe_id in seen_ids or name_lower in seen_names:
+                continue
+            seen_ids.add(recipe_id)
+            seen_names.add(name_lower)
+            
+            # 检查忌口
+            if avoid:
+                desc = (raw.get("description") or metadata.get("description", "") or "").lower()
+                ing_list = raw.get("ingredients") or []
+                ing_parts = []
+                for it in ing_list:
+                    if isinstance(it, dict):
+                        ing_parts.append((it.get("text_quantity") or it.get("name") or ""))
+                    else:
+                        ing_parts.append(str(it))
+                ing_text = " ".join(ing_parts).lower()
+                combined = name_lower + " " + desc + " " + ing_text
+                if any(kw in combined for kw in avoid):
+                    continue
+            
+            structured = _extract_structured_fields_from_raw(raw)
+            matched.append({
+                "id": recipe_id,
+                "name": name,
+                "description": raw.get("description") or metadata.get("description", ""),
+                "category": raw.get("category") or metadata.get("category"),
+                "difficulty": _coerce_optional_int(raw.get("difficulty")),
+                **structured,
+                "similarity": 1.0,  # 精确匹配，相似度设为1.0
+            })
+        
+        return matched
+
+    def search_recipes_with_context(
+        self,
+        query: str,
+        n_results: int = 5,
+        avoid_keywords: Optional[List[str]] = None,
+        min_similarity: Optional[float] = None,
+        specific_dishes: Optional[List[str]] = None,
+        vague_preferences: Optional[List[str]] = None,
+    ) -> List[Dict]:
+        """
+        基于上下文的菜谱搜索：先精确查询具体菜名，再语义查询模糊偏好（排除已找到的）。
+
+        Args:
+            query: 偏好/菜系等语义查询（用于模糊偏好查询）
+            n_results: 期望返回数量
+            avoid_keywords: 忌口关键词列表
+            min_similarity: 最低相似度
+            specific_dishes: 具体菜名列表（如果提供，会先精确查询这些菜名）
+            vague_preferences: 模糊偏好列表（如果提供，会用这些进行语义查询）
+
+        Returns:
+            过滤后的菜谱列表
+        """
+        avoid = [k.strip().lower() for k in (avoid_keywords or []) if k and str(k).strip()]
+        results = []
+        seen_ids = set()
+        
+        # 1. 先精确查询具体菜名
+        if specific_dishes:
+            exact_matches = self.search_recipes_by_names(
+                dish_names=specific_dishes,
+                avoid_keywords=avoid,
+            )
+            for recipe in exact_matches:
+                recipe_id = recipe.get("id")
+                if recipe_id and recipe_id not in seen_ids:
+                    results.append(recipe)
+                    seen_ids.add(recipe_id)
+                    if len(results) >= n_results:
+                        return results
+        
+        # 2. 再语义查询模糊偏好（排除已找到的）
+        remaining_needed = n_results - len(results)
+        if remaining_needed > 0:
+            # 使用模糊偏好或原始query
+            semantic_query = " ".join(vague_preferences) if vague_preferences else (query or "家常菜")
+            fetch_n = max(remaining_needed * 4, 20) if avoid else remaining_needed
+            candidates = self.search_recipes(
+                query=semantic_query,
+                n_results=fetch_n,
+                min_similarity=min_similarity,
+                dedupe_by_name=True,
+            )
+            
+            # 过滤忌口和已找到的
+            for r in candidates:
+                recipe_id = r.get("id")
+                if recipe_id and recipe_id in seen_ids:
+                    continue
+                
+                if avoid:
+                    name = (r.get("name") or "").lower()
+                    desc = (r.get("description") or "").lower()
+                    ing_list = r.get("ingredients") or []
+                    ing_parts = []
+                    for it in ing_list:
+                        if isinstance(it, dict):
+                            ing_parts.append((it.get("text_quantity") or it.get("name") or ""))
+                        else:
+                            ing_parts.append(str(it))
+                    ing_text = " ".join(ing_parts).lower()
+                    combined = name + " " + desc + " " + ing_text
+                    if any(kw in combined for kw in avoid):
+                        continue
+                
+                results.append(r)
+                seen_ids.add(recipe_id)
+                if len(results) >= n_results:
+                    break
+        
+        return results
 
     def get_recipe_by_id(self, recipe_id: str) -> Optional[Dict]:
         """

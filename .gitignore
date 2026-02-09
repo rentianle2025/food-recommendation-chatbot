@@ -41,6 +41,9 @@ chroma_db/
 *.db
 *.sqlite3
 
+# Models (可选：如果模型文件很大，可以添加到 .gitignore)
+# backend/models/
+
 # Environment
 .env
 .env.local

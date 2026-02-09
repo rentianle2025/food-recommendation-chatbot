@@ -289,6 +289,10 @@ process_message()
 合并用户意图 _merge_extracted(ctx, extracted)
 
 根据完成情况进行下一步提问 _ask_next_or_confirm(ctx)
+
+查询向量数据库
+
+
 ```
 
 
@@ -308,6 +312,8 @@ vector_db_service.py
 **/main**
 
 
+
+分的更细一点，preference分具体的菜，和口味风格，如果用户表示想吃“宫保鸡丁”，那么添加到具体的菜，最后搜索vector的时候添加进来
 
 
 

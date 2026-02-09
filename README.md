@@ -120,3 +120,7 @@ food-chatbot/
 ## License
 
 MIT
+
+## 致谢
+
+本项目使用的菜谱数据来源于 [HowToCook](https://github.com/Anduin2017/HowToCook)，感谢 [Anduin2017](https://github.com/Anduin2017) 及其贡献者们提供的优质开源菜谱数据。
