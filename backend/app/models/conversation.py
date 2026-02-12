@@ -94,11 +94,13 @@ class ParsedUserIntent:
     people_count: Optional[int] = None
     dish_count: Optional[int] = None
     soup_count: Optional[int] = None
+    update_dish_count: bool = False  # 仅当用户明确说「几菜」时为 True，才合并 dish_count
+    update_soup_count: bool = False  # 仅当用户明确说「几汤」时为 True，才合并 soup_count
     avoid_foods: List[str] = field(default_factory=list)
     preferences: List[str] = field(default_factory=list)
     no_preferences: bool = False
     no_avoid_foods: bool = False
-    
+
     def to_dict(self) -> Dict[str, Any]:
         """转换为字典格式，只包含非 None 的字段"""
         result: Dict[str, Any] = {}
@@ -108,6 +110,10 @@ class ParsedUserIntent:
             result["dish_count"] = self.dish_count
         if self.soup_count is not None:
             result["soup_count"] = self.soup_count
+        if self.update_dish_count:
+            result["update_dish_count"] = True
+        if self.update_soup_count:
+            result["update_soup_count"] = True
         if self.avoid_foods:
             result["avoid_foods"] = self.avoid_foods
         if self.preferences:
@@ -117,7 +123,7 @@ class ParsedUserIntent:
         if self.no_avoid_foods:
             result["no_avoid_foods"] = self.no_avoid_foods
         return result
-    
+
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "ParsedUserIntent":
         """从字典创建 ParsedUserIntent 实例"""
@@ -125,6 +131,8 @@ class ParsedUserIntent:
             people_count=d.get("people_count"),
             dish_count=d.get("dish_count"),
             soup_count=d.get("soup_count"),
+            update_dish_count=d.get("update_dish_count", False),
+            update_soup_count=d.get("update_soup_count", False),
             avoid_foods=d.get("avoid_foods", []) or [],
             preferences=d.get("preferences", []) or [],
             no_preferences=d.get("no_preferences", False),

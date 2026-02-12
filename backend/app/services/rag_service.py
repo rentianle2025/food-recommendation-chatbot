@@ -155,29 +155,29 @@ class RAGService:
         """
         try:
             ctx_str = json.dumps(context_dict, ensure_ascii=False)
-            
-            # 如果有系统提问，加入到 prompt 中
-            system_context = ""
-            if system_question:
-                system_context = f"\n系统刚才问：{system_question}\n请结合系统的问题来理解用户的回答。例如，如果系统问的是忌口，用户回答「没有」，则理解为没有忌口。"
-                logger.debug("使用系统提问上下文: %s", system_question[:100] if len(system_question) > 100 else system_question)
+            logger.debug("使用系统提问上下文: %s", system_question[:100] if len(system_question) > 100 else system_question)
             
             prompt = f"""从用户消息中提取以下信息，只输出用户在本条消息中明确提到的字段的 JSON，不要编造。
+
 字段说明：
-- people_count: 用餐人数，整数
-- dish_count: 菜的数量，整数
-- soup_count: 汤的数量，整数（没有汤则为 0）
-- avoid_foods: 用户回答有忌口或不想吃时，输出忌口列表，必须是字符串数组。
-- preferences: 用户回答有口味/菜系偏好时，输出偏好列表，必须是字符串数组。
-- no_preferences: 当用户回答没有口味/菜系偏好时，输出 True。
-- no_avoid_foods: 当用户回答没有忌口时，输出 True。
+- people_count: 用餐人数，整数。
+- dish_count: 菜的数量，整数。仅当用户明确说「几菜」「几个菜」「X菜Y汤」时才输出，并同时输出 update_dish_count: true。
+- soup_count: 汤的数量，整数（没有汤则为 0）。仅当用户明确说「几汤」「要汤」等才输出，并同时输出 update_soup_count: true。
+- update_dish_count: 布尔。仅当用户明确说了要几道菜（如「3个菜」「两菜一汤」）时为 true；若用户只说了菜名、口味、菜系，则为 false 或不输出。
+- update_soup_count: 布尔。仅当用户明确说了要几份汤时为 true；否则 false 或不输出。
+- avoid_foods: 用户回答有忌口时，输出忌口列表（字符串数组）。
+- preferences: 用户回答有口味/菜系/具体菜名偏好时，输出偏好列表（字符串数组）。用户说「宫保鸡丁」「川菜」等只填 preferences，不要填 dish_count，也不要 update_dish_count。
+- no_preferences: 用户明确说没有口味/菜系偏好时为 true。
+- no_avoid_foods: 用户明确说没有忌口时为 true。
 
-重要：所有字符串必须用双引号括起来，确保输出的是有效的 JSON 格式。
+重要：用户说「想吃宫保鸡丁」「川菜」「清淡」等都是在说偏好，只输出 preferences，不要输出 dish_count/soup_count，也不要输出 update_dish_count/update_soup_count。只有用户说「3个菜」「2菜1汤」这类明确数量时，才输出 dish_count/soup_count 且对应 update_* 为 true。
 
-只输出一个 JSON 对象，不要其他文字。未提到的字段不要出现在 JSON 里。
-{system_context}
+只输出一个 JSON 对象，不要其他文字。所有字符串用双引号。
+系统提问：{system_question or "无"}
 用户消息：{user_message}
 """
+            logger.info("prompt: %s", prompt)
+
             resp = self.ollama_client.chat_completion(
                 messages=[{"role": "user", "content": prompt}],
                 temperature=0.1,
@@ -200,7 +200,7 @@ class RAGService:
             
         except json.JSONDecodeError as e:
             logger.warning("LLM 返回的 JSON 解析失败: %s，原始内容: %r", e, content[:200] if 'content' in locals() else 'N/A')
-            return {}
+            return ParsedUserIntent()
         except Exception as e:
             err_msg = str(e)
             if "502" in err_msg or "Bad Gateway" in err_msg:

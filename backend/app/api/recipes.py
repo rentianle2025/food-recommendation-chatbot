@@ -65,7 +65,7 @@ async def create_recipe_api(recipe_data: RecipeCreateRequest):
                     detail="菜谱创建失败",
                     error_type="create_error",
                     suggestion="请稍后重试"
-                ).dict()
+                ).model_dump()
             )
             
     except HTTPException:
@@ -78,7 +78,7 @@ async def create_recipe_api(recipe_data: RecipeCreateRequest):
                 detail="创建菜谱失败",
                 error_type="internal_error",
                 suggestion="请稍后重试"
-            ).dict()
+            ).model_dump()
         )
 
 
@@ -100,7 +100,7 @@ async def update_recipe_api(recipe_id: str, recipe_data: RecipeUpdateRequest):
                     detail="菜谱不存在",
                     error_type="not_found",
                     suggestion="请检查菜谱ID是否正确"
-                ).dict()
+                ).model_dump()
             )
         
         recipe_dict = {
@@ -130,7 +130,7 @@ async def update_recipe_api(recipe_id: str, recipe_data: RecipeUpdateRequest):
                     detail="菜谱更新失败",
                     error_type="update_error",
                     suggestion="请稍后重试"
-                ).dict()
+                ).model_dump()
             )
             
     except HTTPException:
@@ -143,7 +143,7 @@ async def update_recipe_api(recipe_id: str, recipe_data: RecipeUpdateRequest):
                 detail="更新菜谱失败",
                 error_type="internal_error",
                 suggestion="请稍后重试"
-            ).dict()
+            ).model_dump()
         )
 
 
@@ -165,7 +165,7 @@ async def delete_recipe_api(recipe_id: str):
                     detail="菜谱不存在",
                     error_type="not_found",
                     suggestion="请检查菜谱ID是否正确"
-                ).dict()
+                ).model_dump()
             )
         
         # 调用向量数据库服务删除菜谱
@@ -184,7 +184,7 @@ async def delete_recipe_api(recipe_id: str):
                     detail="菜谱删除失败",
                     error_type="delete_error",
                     suggestion="请稍后重试"
-                ).dict()
+                ).model_dump()
             )
             
     except HTTPException:
@@ -197,7 +197,7 @@ async def delete_recipe_api(recipe_id: str):
                 detail="删除菜谱失败",
                 error_type="internal_error",
                 suggestion="请稍后重试"
-            ).dict()
+            ).model_dump()
         )
 
 
@@ -254,5 +254,5 @@ async def list_recipes_api(
                 detail="获取菜谱列表失败",
                 error_type="internal_error",
                 suggestion="请稍后重试"
-            ).dict()
+            ).model_dump()
         )
