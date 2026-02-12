@@ -14,17 +14,33 @@ from ..models.conversation import (
 )
 from .vector_db_service import get_vector_db_service
 from .rag_service import get_rag_service
+from .suggestion_builder import (
+    build_confirmation_suggestions,
+    format_confirmation_message,
+    ensure_full_recipe,
+)
+from ..core.messages import (
+    INTENT_NOT_RECOGNIZED,
+    QUESTION_PEOPLE,
+    QUESTION_DISH_SOUP,
+    QUESTION_AVOID,
+    QUESTION_PREFERENCES,
+    SUGGEST_DISH_SOUP_ZERO,
+    SUGGEST_DISH_SOUP,
+    CONFIRM_KEYWORDS,
+    HEADER_FIRST_RECOMMEND,
+    HEADER_ADJUSTED_RECOMMEND,
+    FOOTER_CONFIRM_DEFAULT,
+    FOOTER_CONFIRM_ADJUSTED,
+    FINAL_REPLY_AFTER_RECOMMEND,
+    RECIPE_DETAIL_FOOTER,
+    RESTART_TRIGGERS,
+    NO_RECIPES_FOUND,
+    LABEL_NONE,
+    DEFAULT_PREFERENCE,
+)
 
 logger = logging.getLogger(__name__)
-
-# ============================================================================
-# 常量定义
-# ============================================================================
-
-# 解析用户意图失败时的固定引导语（引导用户更具体地回答）
-_INTENT_NOT_RECOGNIZED_MSG = (
-    "没有识别到您的意思，请说得具体一点哦～"
-)
 
 # 会话存储
 _sessions: Dict[str, Dict[str, Any]] = {}
@@ -37,8 +53,8 @@ _sessions: Dict[str, Dict[str, Any]] = {}
 def _suggest_dish_soup(people_count: int) -> str:
     """根据人数建议菜数和汤数"""
     if people_count <= 0:
-        return "总有人要吃饭吧"
-    return f"{people_count} ~ {people_count + 1}个菜就够啦, 可以再加个汤"
+        return SUGGEST_DISH_SOUP_ZERO
+    return SUGGEST_DISH_SOUP.format(low=people_count, high=people_count + 1)
 
 # ============================================================================
 # 会话管理函数
@@ -95,12 +111,10 @@ def _merge_extracted(ctx: ConversationContext, extracted: ParsedUserIntent) -> N
             pass
     if extracted.no_avoid_foods:
         # 用户明确表示没有忌口
-        logger.info("用户表示没有忌口")
         ctx.avoid_foods = []
         ctx.avoid_foods_answered = True
     elif extracted.avoid_foods:
         # 用户有具体忌口
-        logger.info("extracted.avoid_foods: %s", extracted.avoid_foods)
         existing = set(ctx.avoid_foods or [])
         new_items = [item for item in extracted.avoid_foods if item != "无忌口"]
         ctx.avoid_foods = list(existing | set(new_items))
@@ -109,7 +123,6 @@ def _merge_extracted(ctx: ConversationContext, extracted: ParsedUserIntent) -> N
     # 偏好处理
     if extracted.no_preferences:
         # 用户明确表示没有偏好
-        logger.info("用户表示没有偏好")
         ctx.preferences = []
         ctx.preferences_answered = True
     elif extracted.preferences:
@@ -121,65 +134,17 @@ def _merge_extracted(ctx: ConversationContext, extracted: ParsedUserIntent) -> N
 
 
 # ============================================================================
-# 推荐生成相关函数
+# 推荐生成相关函数（候选构建在 suggestion_builder，此处仅做最终推荐与状态衔接）
 # ============================================================================
-
-def _build_confirmation_suggestions(ctx: ConversationContext) -> List[Dict[str, Any]]:
-    """根据当前上下文（偏好、几菜几汤、忌口）生成确认阶段的推荐列表，并写入 ctx.current_suggestions。"""
-    vec = get_vector_db_service()
-    rag = get_rag_service()
-    preferences = ctx.preferences or []
-    preference_analysis = rag.analyze_preferences(preferences)
-    specific_dishes = preference_analysis.get("specific_dishes", [])
-    vague_preferences = preference_analysis.get("vague_preferences", [])
-    query_base = " ".join(vague_preferences) if vague_preferences else "家常菜"
-    dish_n = ctx.dish_count or 3
-    soup_n = ctx.soup_count or 0
-    suggestions = vec.search_recipes_with_context(
-        query=query_base,
-        dish_n=dish_n,
-        soup_n=soup_n,
-        avoid_keywords=ctx.avoid_foods,
-        specific_dishes=specific_dishes,
-        vague_preferences=vague_preferences,
-    )
-    ctx.current_suggestions = suggestions
-    return suggestions
-
-
-def _format_confirmation_message(
-    suggestions: List[Dict[str, Any]],
-    header: str,
-    dish_n: int,
-    soup_n: int,
-    footer: str = "没问题的话我来为您介绍这几道菜；想换菜或调整口味直接说～",
-) -> str:
-    """拼接确认阶段回复：标题 + 编号菜名列表 + 结尾引导。"""
-    lines = [header]
-    for i, r in enumerate(suggestions[: (dish_n + soup_n) or 5], 1):
-        lines.append(f"{i}. {r.get('name', '未知')}")
-    lines.append(footer)
-    return "\n".join(lines)
-
-
-def _ensure_full_recipe(r: Dict[str, Any], vec) -> Dict[str, Any]:
-    """若菜谱缺 RAG 所需字段（如 ingredients/steps），则按 id 从向量库补全。"""
-    need_fetch = not (r.get("ingredients") is not None and r.get("steps") is not None)
-    if need_fetch and r.get("id"):
-        full = vec.get_recipe_by_id(r["id"])
-        if full:
-            return full
-    return r
-
 
 async def _generate_final_recommendation(ctx: ConversationContext) -> Tuple[str, ConversationState, List[Dict[str, Any]]]:
     """最终推荐：已确认，直接用 context 里的 current_suggestions；缺完整数据时按 id 从向量库补全，再走 RAG 生成推荐语。"""
     recipes_raw = ctx.current_suggestions or []
     if not recipes_raw:
-        return "暂未找到符合条件的菜谱，您可以放宽偏好或忌口再试～", ConversationState.FINAL_RECOMMENDATION, []
+        return NO_RECIPES_FOUND, ConversationState.FINAL_RECOMMENDATION, []
 
     vec = get_vector_db_service()
-    recipes = [_ensure_full_recipe(r, vec) for r in recipes_raw]
+    recipes = [ensure_full_recipe(r, vec) for r in recipes_raw]
     rag = get_rag_service()
     dish_n = max(1, ctx.dish_count or 3)
     soup_n = ctx.soup_count or 0
@@ -189,8 +154,8 @@ async def _generate_final_recommendation(ctx: ConversationContext) -> Tuple[str,
         ctx.people_count or 0,
         dish_n,
         soup_n,
-        "、".join(avoid) if avoid else "无",
-        "、".join(ctx.preferences or ["家常"]),
+        "、".join(avoid) if avoid else LABEL_NONE,
+        "、".join(ctx.preferences or [DEFAULT_PREFERENCE]),
     )
     response = await rag.generate_recommendation_from_recipes(recipes, user_context)
     return response, ConversationState.FINAL_RECOMMENDATION, recipes
@@ -203,22 +168,21 @@ async def _ask_next_or_confirm(ctx: ConversationContext) -> Tuple[str, Conversat
 
     if not step1:
         if ctx.people_count is None:
-            return "先了解一下～请问有几个人用餐？", ConversationState.INITIAL, []
-        # 已有人数，问几菜几汤
+            return QUESTION_PEOPLE, ConversationState.INITIAL, []
         hint = _suggest_dish_soup(ctx.people_count or 2)
-        return f"好的，{ctx.people_count} 人用餐。那您想要几个菜几个汤呢？（{hint}）", ConversationState.INITIAL, []
+        return QUESTION_DISH_SOUP.format(people_count=ctx.people_count, hint=hint), ConversationState.INITIAL, []
 
     if not step2:
-        return "请问有什么忌口吗？比如不吃辣、不吃海鲜；没有就说「没有」。", ConversationState.INITIAL, []
+        return QUESTION_AVOID, ConversationState.INITIAL, []
 
     if not step3:
-        return "今天有没有特别想吃的菜或菜系？比如川菜、清淡、下饭菜等。", ConversationState.INITIAL, []
+        return QUESTION_PREFERENCES, ConversationState.INITIAL, []
 
-    # 三步都齐了 → 生成初步推荐并进入确认
-    suggestions = _build_confirmation_suggestions(ctx)
+    # 三步都齐了 → 检索候选 + LLM 规划搭配 → 进入确认
+    suggestions = await build_confirmation_suggestions(ctx)
     dish_n = ctx.dish_count or 3
     soup_n = ctx.soup_count or 0
-    response = _format_confirmation_message(suggestions, "根据您的需求，我初步推荐：", dish_n, soup_n)
+    response = format_confirmation_message(suggestions, HEADER_FIRST_RECOMMEND, dish_n, soup_n, FOOTER_CONFIRM_DEFAULT)
     return response, ConversationState.CONFIRMATION, suggestions
 
 
@@ -229,7 +193,7 @@ async def _ask_next_or_confirm(ctx: ConversationContext) -> Tuple[str, Conversat
 async def _handle_confirmation(session_id: str, message: str, ctx: ConversationContext) -> Tuple[str, ConversationState, List[Dict[str, Any]]]:
     """确认阶段：用户说可以 → 最终推荐；否则可再解析并更新后重新推荐。"""
     msg = (message or "").strip()
-    if msg in ("可以", "就这些", "行", "好的", "没问题", "就这个"):
+    if msg in CONFIRM_KEYWORDS:
         return await _generate_final_recommendation(ctx)
 
     # 用户要调整：用 LLM 再解析一次，可能更新忌口/偏好，再查一轮
@@ -240,22 +204,35 @@ async def _handle_confirmation(session_id: str, message: str, ctx: ConversationC
     extracted = await asyncio.to_thread(rag.parse_user_answers, message, ctx.to_dict(), prev_system_question)
     _merge_extracted(ctx, extracted)
 
-    suggestions = _build_confirmation_suggestions(ctx)
+    suggestions = await build_confirmation_suggestions(ctx)
     dish_n = ctx.dish_count or 3
     soup_n = ctx.soup_count or 0
-    response = _format_confirmation_message(
+    response = format_confirmation_message(
         suggestions,
-        "已按您的意思调整，当前推荐：",
+        HEADER_ADJUSTED_RECOMMEND,
         dish_n,
         soup_n,
-        footer="没问题的话我来为您介绍这几道菜；还想调整直接说～",
+        footer=FOOTER_CONFIRM_ADJUSTED,
     )
     return response, ConversationState.CONFIRMATION, suggestions
 
 
 async def _handle_final(session_id: str, message: str, ctx: ConversationContext) -> Tuple[str, ConversationState, List[Dict[str, Any]]]:
-    """推荐完成后"""
-    return "还想再配一桌菜可以说「再推荐一桌」；问某道菜的做法也可以直接说菜名～", ConversationState.FINAL_RECOMMENDATION, []
+    """推荐完成后：若用户问某道菜的做法则返回详细做法，否则返回引导语。"""
+    suggestions = ctx.current_suggestions or []
+    if not suggestions:
+        return FINAL_REPLY_AFTER_RECOMMEND, ConversationState.FINAL_RECOMMENDATION, []
+
+    rag = get_rag_service()
+    dish_index = await asyncio.to_thread(rag.parse_recipe_query, (message or "").strip(), suggestions)
+    if dish_index is not None and 1 <= dish_index <= len(suggestions):
+        vec = get_vector_db_service()
+        recipe = ensure_full_recipe(suggestions[dish_index - 1], vec)
+        detail = rag.format_recipe_detail(recipe)
+        response = detail + "\n\n" + RECIPE_DETAIL_FOOTER
+        return response, ConversationState.FINAL_RECOMMENDATION, suggestions
+
+    return FINAL_REPLY_AFTER_RECOMMEND, ConversationState.FINAL_RECOMMENDATION, suggestions
 
 
 # ============================================================================
@@ -280,7 +257,7 @@ async def process_message(session_id: str, message: str) -> Dict[str, Any]:
     ctx = ConversationContext.from_dict(session["context"])
 
     # 2. 检查是否重新开始
-    if "再推荐" in (message or "") or "重新" in (message or "") or "再来" in (message or ""):
+    if any(trigger in (message or "") for trigger in RESTART_TRIGGERS):
         state = ConversationState.INITIAL
         ctx = ConversationContext()
 
@@ -297,16 +274,13 @@ async def process_message(session_id: str, message: str) -> Dict[str, Any]:
         # INITIAL：LLM 解析用户消息并合并；解析失败时返回固定引导语，不合并、不推进
         rag = get_rag_service()
         prev_system_question = session.get("last_system_question")
-        if prev_system_question:
-            logger.debug("使用系统提问上下文解析用户回答: %s", prev_system_question[:100] if len(prev_system_question) > 100 else prev_system_question)
         try:
             extracted = await asyncio.to_thread(rag.parse_user_answers, message, ctx.to_dict(), prev_system_question)
         except Exception as e:
             logger.warning("LLM 解析用户意图失败: %s", e)
             extracted = None
         if extracted is None:
-            # 引导语 + 再问一次（若有上次提问则附上）
-            response = _INTENT_NOT_RECOGNIZED_MSG
+            response = INTENT_NOT_RECOGNIZED
             if prev_system_question and str(prev_system_question).strip():
                 response = response + "\n" + prev_system_question.strip()
             suggestions = []
