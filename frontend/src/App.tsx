@@ -14,7 +14,7 @@ export interface Message {
 function App() {
   const [activeTab, setActiveTab] = useState<'chat' | 'recipes'>('chat');
   const [messages, setMessages] = useState<Message[]>([
-    { id: 1, content: '你好！我是你的美食推荐助手。说说你想吃什么或口味偏好，我会先问清人数、几菜几汤和忌口，再给你配一桌菜～', isUser: false }
+    { id: 1, content: '你好！我是你的美食推荐助手。请问今天有几个人用餐？', isUser: false }
   ]);
 
   return (

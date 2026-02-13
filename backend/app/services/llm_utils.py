@@ -28,7 +28,11 @@ def extract_json_from_response(content: str) -> Optional[Dict[str, Any]]:
     end = text.rfind("}")
     if end <= start:
         return None
+    raw = text[start : end + 1]
+    # 去掉键值对末尾的多余逗号（LLM 常输出 trailing comma），避免 JSONDecodeError
+    raw = re.sub(r",\s*}", "}", raw)
+    raw = re.sub(r",\s*]", "]", raw)
     try:
-        return json.loads(text[start : end + 1])
+        return json.loads(raw)
     except json.JSONDecodeError:
         return None

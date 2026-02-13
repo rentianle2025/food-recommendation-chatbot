@@ -38,17 +38,18 @@ async def build_confirmation_suggestions(ctx: ConversationContext) -> List[Dict[
     query_base = " ".join(vague_preferences) if vague_preferences else "家常菜"
     dish_n = ctx.dish_count or 3
     soup_n = ctx.soup_count or 0
-    candidate_dish_n = min(dish_n * 6, 20)
-    candidate_soup_n = min(soup_n * 4, 8)
-    candidates = vec.search_recipes_with_context(
+    candidates_by_category = vec.search_recipes_with_context(
         query=query_base,
-        dish_n=candidate_dish_n,
-        soup_n=candidate_soup_n,
+        dish_n=dish_n,
+        soup_n=soup_n,
         avoid_keywords=avoid_foods,
         specific_dishes=specific_dishes,
         vague_preferences=vague_preferences,
     )
-    if not candidates:
+    meat = candidates_by_category.get("dishes_meat") or []
+    veg = candidates_by_category.get("dishes_veg") or []
+    soups = candidates_by_category.get("soups") or []
+    if not meat and not veg and not soups:
         ctx.current_suggestions = []
         return []
 
@@ -60,7 +61,10 @@ async def build_confirmation_suggestions(ctx: ConversationContext) -> List[Dict[
         "、".join(ctx.preferences or [DEFAULT_PREFERENCE]),
     )
     suggestions = await rag.plan_meal_from_candidates(
-        candidates, dish_n, soup_n, user_context,
+        candidates_by_category,
+        dish_n,
+        soup_n,
+        user_context,
         preference_hint=vague_preferences,
         avoid_hint=avoid_foods,
     )

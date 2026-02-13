@@ -5,7 +5,7 @@ RAG 服务：LLM 解析用户意图、套餐搭配规划、根据菜谱列表生
 import asyncio
 import json
 import logging
-from typing import List, Dict, Optional, Any
+from typing import List, Dict, Optional, Any, Union
 
 from .ollama_client import OllamaClient
 from .llm_utils import extract_json_from_response
@@ -13,6 +13,7 @@ from ..core.config import settings
 from ..core.prompts import (
     PARSE_USER_ANSWERS,
     PLAN_MEAL_FROM_CANDIDATES,
+    PLAN_MEAL_BY_CATEGORY,
     GENERATE_RECOMMENDATION_SYSTEM,
     PARSE_RECIPE_QUERY,
 )
@@ -121,9 +122,21 @@ class RAGService:
             )
         return "\n".join(context_parts) if context_parts else LABEL_NONE
 
+    def _format_candidate_lines(self, items: List[Dict]) -> str:
+        """将候选列表格式化为「序号. id=xxx 名称=xxx 描述=xxx」多行文本。"""
+        lines = []
+        for i, r in enumerate(items, 1):
+            rid = r.get("id") or ""
+            name = (r.get("name") or RECIPE_NAME_UNKNOWN).strip()
+            desc = (r.get("description") or "").strip()
+            if len(desc) > 80:
+                desc = desc[:80].rstrip() + "…"
+            lines.append(f"{i}. id={rid} 名称={name} 描述={desc}")
+        return "\n".join(lines) if lines else "无"
+
     def _plan_meal_from_candidates_sync(
         self,
-        candidates: List[Dict],
+        candidates: Union[List[Dict], Dict[str, List[Dict]]],
         dish_n: int,
         soup_n: int,
         user_context: str,
@@ -131,14 +144,77 @@ class RAGService:
         avoid_hint: Optional[List[str]] = None,
     ) -> List[Dict]:
         """
-        阶段3：从候选中由 LLM 规划出一套搭配合理的套餐（先菜后汤）。
-        preference_hint / avoid_hint 为增强后的偏好与避免项，用于在 prompt 中强调，便于 LLM 更精准选菜。
-        返回选中的菜谱列表，顺序为 LLM 指定的顺序；若 LLM 解析失败则退回按候选顺序取前 dish_n 菜 + 前 soup_n 汤。
+        阶段3：从候选中由 LLM 规划套餐。candidates 可为「荤/素/汤」三分列表（dict），
+        则按类型均衡选；或为单一列表（list）则走原逻辑。
         """
-        if not candidates or (dish_n <= 0 and soup_n <= 0):
+        total_want = dish_n + soup_n
+        if total_want <= 0:
+            return []
+
+        # 按「荤/素/汤」三分结构处理
+        if isinstance(candidates, dict):
+            meat = candidates.get("dishes_meat") or []
+            veg = candidates.get("dishes_veg") or []
+            soups = candidates.get("soups") or []
+            if not meat and not veg and not soups:
+                return []
+            id_to_recipe = {r.get("id"): r for r in meat + veg + soups if r.get("id")}
+            prefs_str = "、".join(preference_hint) if preference_hint else LABEL_NONE
+            avoid_str = "、".join(avoid_hint) if avoid_hint else LABEL_NONE
+            prompt = PLAN_MEAL_BY_CATEGORY.format(
+                dish_n=dish_n,
+                soup_n=soup_n,
+                total_want=total_want,
+                user_context=user_context,
+                prefs_str=prefs_str,
+                avoid_str=avoid_str,
+                meat_candidates_text=self._format_candidate_lines(meat),
+                veg_candidates_text=self._format_candidate_lines(veg),
+                soup_candidates_text=self._format_candidate_lines(soups),
+            )
+            try:
+                resp = self.ollama_client.chat_completion(
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.2,
+                    max_tokens=400,
+                )
+                content = (resp.choices[0].message.content or "").strip()
+                data = extract_json_from_response(content)
+                ids = (data.get("selected_ids") or []) if data else []
+                if isinstance(ids, list):
+                    seen = set()
+                    ordered = []
+                    for rid in ids:
+                        if rid in id_to_recipe and rid not in seen:
+                            seen.add(rid)
+                            ordered.append(id_to_recipe[rid])
+                    if len(ordered) >= total_want:
+                        return ordered[:total_want]
+            except (json.JSONDecodeError, KeyError, TypeError) as e:
+                logger.warning("LLM 套餐规划 JSON 解析失败，使用荤素均衡回退: %s", e)
+            # 回退：荤素均衡取菜，再取汤
+            ordered = []
+            need_meat = (dish_n + 1) // 2
+            need_veg = dish_n - need_meat
+            for r in meat[:need_meat]:
+                ordered.append(r)
+            for r in veg[:need_veg]:
+                ordered.append(r)
+            if len(ordered) < dish_n:
+                for r in meat[need_meat:] + veg[need_veg:]:
+                    if len(ordered) >= dish_n:
+                        break
+                    if r.get("id") and r not in ordered:
+                        ordered.append(r)
+            ordered = ordered[:dish_n]
+            for r in soups[:soup_n]:
+                ordered.append(r)
+            return ordered[:total_want]
+
+        # 原逻辑：单一列表
+        if not candidates or not isinstance(candidates, list):
             return []
         id_to_recipe = {r.get("id"): r for r in candidates if r.get("id")}
-        # 构建候选简述（序号、id、名称、分类、一句话描述）
         lines = []
         for i, r in enumerate(candidates):
             rid = r.get("id") or ""
@@ -149,7 +225,6 @@ class RAGService:
                 desc = desc[:80].rstrip() + "…"
             lines.append(f"{i}. id={rid} 名称={name} 分类={cat} 描述={desc}")
         candidates_text = "\n".join(lines)
-        total_want = dish_n + soup_n
         prefs_str = "、".join(preference_hint) if preference_hint else LABEL_NONE
         avoid_str = "、".join(avoid_hint) if avoid_hint else LABEL_NONE
         prompt = PLAN_MEAL_FROM_CANDIDATES.format(
@@ -182,21 +257,20 @@ class RAGService:
                     return ordered[:total_want]
         except (json.JSONDecodeError, KeyError, TypeError) as e:
             logger.warning("LLM 套餐规划 JSON 解析失败，使用候选顺序回退: %s", e)
-        # 回退：按候选顺序取前 dish_n 个非汤 + 前 soup_n 个汤
         dishes = [r for r in candidates if (r.get("category") or "").strip() != CATEGORY_SOUP][:dish_n]
         soups = [r for r in candidates if (r.get("category") or "").strip() == CATEGORY_SOUP][:soup_n]
         return dishes + soups
 
     async def plan_meal_from_candidates(
         self,
-        candidates: List[Dict],
+        candidates: Union[List[Dict], Dict[str, List[Dict]]],
         dish_n: int,
         soup_n: int,
         user_context: str,
         preference_hint: Optional[List[str]] = None,
         avoid_hint: Optional[List[str]] = None,
     ) -> List[Dict]:
-        """从候选中由 LLM 规划套餐（异步封装）；可传入增强后的偏好与避免项以提升选菜精准度。"""
+        """从候选中由 LLM 规划套餐。candidates 可为荤/素/汤三分 dict，则强制分类型均衡选。"""
         return await asyncio.to_thread(
             self._plan_meal_from_candidates_sync,
             candidates,
@@ -226,6 +300,7 @@ class RAGService:
         enhanced_prompt = GENERATE_RECOMMENDATION_SYSTEM.format(
             context=context_text,
             user_context=user_context,
+            dish_count=len(recipes),
         )
         return await self._generate_with_llm(
             user_query=user_context,
@@ -246,12 +321,15 @@ class RAGService:
             system_question: 系统刚才问的问题（可选），用于帮助 LLM 理解用户回答的上下文
         """
         try:
-            ctx_str = json.dumps(context_dict, ensure_ascii=False)
-            logger.debug("使用系统提问上下文: %s", system_question[:100] if len(system_question) > 100 else system_question)
-            
+            suggestions = context_dict.get("current_suggestions") or []
+            current_suggestions_summary = "\n".join(
+                f"{i}. {r.get('name') or '未知'}" for i, r in enumerate(suggestions, 1)
+            ) if suggestions else "无"
+            logger.debug("使用系统提问上下文: %s", system_question[:100] if len(system_question or "") > 100 else system_question)
             prompt = PARSE_USER_ANSWERS.format(
                 system_question=system_question or LABEL_NONE,
                 user_message=user_message,
+                current_suggestions_summary=current_suggestions_summary,
             )
 
             resp = self.ollama_client.chat_completion(

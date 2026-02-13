@@ -290,9 +290,19 @@ process_message()
 
 根据完成情况进行下一步提问 _ask_next_or_confirm(ctx)
 
-查询向量数据库
+生成推荐 _build_confirmation_suggestions
+1. analyze_preferences（），根据用户偏好，解析出具体菜品偏好和模糊口味偏好
+2. get_preference_enhancer().enhance(preference)，通过LLM增强用户偏好
+3， search_recipes_with_context()，拿着扩展好的偏好（具体+模糊）和用户的context（几菜几汤，偏好，忌口）去匹配菜品
+
+query_base = 如果没有偏好，默认提示词“家常菜”
+- 菜：query_base
+- 汤：query_base+“汤 粥“
+对于用户偏好的具体菜品优先进行精确查询，然后按照用户的偏好口味进行语意查询
 
 
+将收集到的菜谱和用户上下文给到LLM，生成推荐
+rag.generate_recommendation_from_recipes
 ```
 
 
@@ -316,4 +326,8 @@ vector_db_service.py
 分的更细一点，preference分具体的菜，和口味风格，如果用户表示想吃“宫保鸡丁”，那么添加到具体的菜，最后搜索vector的时候添加进来
 
 
+
+
+
+对于没有偏好的用户，做一些营养均衡的，但有随机性的推荐
 

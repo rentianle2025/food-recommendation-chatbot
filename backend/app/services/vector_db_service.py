@@ -4,6 +4,7 @@
 import chromadb
 import logging
 import random
+import time
 from chromadb.config import Settings
 from typing import List, Dict, Optional, Any
 
@@ -15,6 +16,7 @@ except ImportError:
     _SENTENCE_TRANSFORMERS_AVAILABLE = False  # 如果未安装，设为 False
 
 from ..core.config import settings
+from ..core.messages import CATEGORY_SOUP, CATEGORIES_MEAT, CATEGORIES_VEGETARIAN
 
 logger = logging.getLogger(__name__)
 
@@ -255,8 +257,8 @@ _WEIGHT_FULL = 0.2
 _DESC_MAX_CHARS = 200
 _INGREDIENT_MAX_ITEMS = 40
 
-# 按 category 判断是否为汤/粥（数据源 all_recipes.json 中汤类为「汤羹」）
-_CATEGORY_SOUP_CONgee = "汤羹"
+# 与 core.messages 一致，便于本地判断
+_CATEGORY_SOUP_CONgee = CATEGORY_SOUP
 
 
 def build_recipe_document_title(recipe: Dict) -> str:
@@ -602,6 +604,170 @@ class VectorDBService:
         
         return matched
 
+    def _is_soup_category(self, recipe: Dict) -> bool:
+        cat = (recipe.get("category") or "").strip()
+        return cat == _CATEGORY_SOUP_CONgee
+
+    def _is_meat_category(self, recipe: Dict) -> bool:
+        cat = (recipe.get("category") or "").strip()
+        return cat in CATEGORIES_MEAT
+
+    def _is_vegetarian_category(self, recipe: Dict) -> bool:
+        cat = (recipe.get("category") or "").strip()
+        return cat in CATEGORIES_VEGETARIAN
+
+    def _avoid_filter(self, recipe: Dict, avoid_keywords: List[str]) -> bool:
+        if not avoid_keywords:
+            return False
+        name = (recipe.get("name") or "").lower()
+        desc = (recipe.get("description") or "").lower()
+        ing_list = recipe.get("ingredients") or []
+        ing_parts = []
+        for it in ing_list:
+            if isinstance(it, dict):
+                ing_parts.append((it.get("text_quantity") or it.get("name") or ""))
+            else:
+                ing_parts.append(str(it))
+        ing_text = " ".join(ing_parts).lower()
+        combined = name + " " + desc + " " + ing_text
+        return any(kw in combined for kw in avoid_keywords)
+
+    def _normalize_dish_name(self, name: str) -> str:
+        """规范化菜名：去尾「的做法」、小写、去首尾空格，用于精确匹配比较。"""
+        s = (name or "").strip().lower()
+        if s.endswith("的做法"):
+            s = s[:-3].strip()
+        return s
+
+    def _is_exact_name_match(self, recipe_name: str, user_input: str) -> bool:
+        """是否名称完全一致：仅当规范化后两者相等才视为精确匹配（红烧 ≠ 红烧鱼）。"""
+        a = self._normalize_dish_name(recipe_name)
+        b = self._normalize_dish_name(user_input)
+        return bool(a and b and a == b)
+
+    def _select_best_match(self, matches: List[Dict], dish_name: str) -> Optional[Dict]:
+        """从候选中选一条，优先名称完全一致；用于精确匹配阶段时调用方应先按 _is_exact_name_match 过滤。"""
+        if not matches:
+            return None
+        dish_clean = self._normalize_dish_name(dish_name)
+        for r in matches:
+            name = self._normalize_dish_name(r.get("name") or "")
+            if name == dish_clean:
+                return r
+        return matches[0]
+
+    def _build_dish_query(self, query: str, vague_preferences: Optional[List[str]]) -> str:
+        parts = []
+        if vague_preferences:
+            parts.extend(vague_preferences)
+        if query:
+            parts.append(query)
+        if not parts:
+            return "家常菜"
+        return " ".join(parts) + " 热菜"
+
+    def _fetch_dish_candidates(
+        self,
+        query: str,
+        n_needed: int,
+        min_similarity: Optional[float],
+        seen_ids: set,
+        seen_names: set,
+        avoid_keywords: List[str],
+    ) -> List[Dict]:
+        fetch_n = min(n_needed * 6, 50)
+        candidates = self.search_recipes(
+            query=query,
+            n_results=fetch_n,
+            min_similarity=min_similarity,
+            dedupe_by_name=True,
+        )
+        out = []
+        for r in candidates:
+            rid = r.get("id")
+            name = (r.get("name") or "").lower()
+            if not rid or rid in seen_ids or name in seen_names:
+                continue
+            if self._is_soup_category(r) or self._avoid_filter(r, avoid_keywords):
+                continue
+            out.append(r)
+        return out
+
+    def _fetch_soup_candidates(
+        self,
+        vague_preferences: Optional[List[str]],
+        n_needed: int,
+        min_similarity: Optional[float],
+        seen_ids: set,
+        seen_names: set,
+        avoid_keywords: List[str],
+    ) -> List[Dict]:
+        soup_query = " ".join(vague_preferences) if vague_preferences else ""
+        soup_query = (soup_query + " 汤 粥").strip() or "汤 粥"
+        fetch_n = max(n_needed * 4, 20)
+        candidates = self.search_recipes(
+            query=soup_query,
+            n_results=fetch_n,
+            min_similarity=min_similarity,
+            dedupe_by_name=True,
+        )
+        out = []
+        for r in candidates:
+            rid = r.get("id")
+            name = (r.get("name") or "").lower()
+            if not rid or rid in seen_ids or name in seen_names:
+                continue
+            if not self._is_soup_category(r) or self._avoid_filter(r, avoid_keywords):
+                continue
+            out.append(r)
+        return out
+
+    def _add_if_not_seen(
+        self,
+        recipe: Dict,
+        selected: List[Dict],
+        seen_ids: set,
+        seen_names: set,
+    ) -> bool:
+        rid = recipe.get("id")
+        rname = (recipe.get("name") or "").lower()
+        if rid in seen_ids or rname in seen_names:
+            return False
+        seen_ids.add(rid)
+        seen_names.add(rname)
+        selected.append(recipe)
+        return True
+
+    def _select_balanced_dishes(
+        self,
+        candidates: List[Dict],
+        n_needed: int,
+        seen_ids: set,
+        seen_names: set,
+    ) -> List[Dict]:
+        meat = [c for c in candidates if self._is_meat_category(c)]
+        veg = [c for c in candidates if self._is_vegetarian_category(c)]
+        other = [c for c in candidates if c not in meat and c not in veg]
+        need_meat = (n_needed + 1) // 2
+        need_veg = n_needed - need_meat
+        selected = []
+        for r in meat:
+            if need_meat <= 0:
+                break
+            if self._add_if_not_seen(r, selected, seen_ids, seen_names):
+                need_meat -= 1
+        for r in veg:
+            if need_veg <= 0:
+                break
+            if self._add_if_not_seen(r, selected, seen_ids, seen_names):
+                need_veg -= 1
+        if len(selected) < n_needed:
+            for r in other + meat + veg:
+                if len(selected) >= n_needed:
+                    break
+                self._add_if_not_seen(r, selected, seen_ids, seen_names)
+        return selected
+
     def search_recipes_with_context(
         self,
         query: str,
@@ -613,115 +779,110 @@ class VectorDBService:
         vague_preferences: Optional[List[str]] = None,
     ) -> List[Dict]:
         """
-        基于上下文的菜谱搜索：先按精确偏好(specific_dishes)查一次，按 category 分为菜/汤；
-        再按剩余数量分别补足菜和汤。返回顺序：先 dish_n 道菜，再 soup_n 道汤。
-
-        Args:
-            query: 偏好/菜系等语义查询（用于模糊偏好补足）
-            dish_n: 需要的菜数量
-            soup_n: 需要的汤数量
-            avoid_keywords: 忌口关键词列表
-            min_similarity: 最低相似度
-            specific_dishes: 具体菜名列表（如「宫保鸡丁」「汤」「皮蛋瘦肉粥」），菜和汤都可传，查一次后按 category 归入菜/汤
-            vague_preferences: 模糊偏好列表（用于语义补足）
-
-        Returns:
-            过滤后的菜谱列表，前 dish_n 个为菜，后 soup_n 个为汤
+        基于上下文的菜谱搜索（优化版）：精确匹配 → 按需补足菜（荤素均衡）→ 补足汤 → 返回。
         """
-        avoid = [k.strip().lower() for k in (avoid_keywords or []) if k and str(k).strip()]
+        start_time = time.time()
+        avoid_keywords = [k.strip().lower() for k in (avoid_keywords or []) if k and str(k).strip()]
         seen_ids: set = set()
+        seen_names: set = set()
         exact_dishes: List[Dict] = []
         exact_soups: List[Dict] = []
 
-        def _is_soup(r: Dict) -> bool:
-            cat = (r.get("category") or "").strip()
-            return cat == _CATEGORY_SOUP_CONgee
-
-        def _avoid_filter(r: Dict) -> bool:
-            if not avoid:
-                return False
-            name = (r.get("name") or "").lower()
-            desc = (r.get("description") or "").lower()
-            ing_list = r.get("ingredients") or []
-            ing_parts = []
-            for it in ing_list:
-                if isinstance(it, dict):
-                    ing_parts.append((it.get("text_quantity") or it.get("name") or ""))
-                else:
-                    ing_parts.append(str(it))
-            ing_text = " ".join(ing_parts).lower()
-            combined = name + " " + desc + " " + ing_text
-            return any(kw in combined for kw in avoid)
-
-        # 1. 精确偏好查一次，按 category 分为菜 / 汤
+        # 1. 精确匹配阶段：仅接受名称 100% 完全一致（规范化后相等），如宫保鸡丁=宫保鸡丁，红烧≠红烧鱼
         if specific_dishes:
             for dish_name in specific_dishes:
                 dish_clean = (dish_name or "").strip()
-                if not dish_clean:
+                if not dish_clean or self._normalize_dish_name(dish_clean) in seen_names:
                     continue
-                exact_matches = self.search_recipes_by_names(
+                matches = self.search_recipes_by_names(
                     dish_names=[dish_name],
-                    avoid_keywords=avoid,
+                    avoid_keywords=avoid_keywords,
                 )
-                if not exact_matches:
+                if not matches:
+                    logger.debug("未精确匹配到: %s", dish_name)
                     continue
-                recipe = random.choice(exact_matches) if len(exact_matches) > 1 else exact_matches[0]
-                recipe_id = recipe.get("id")
-                logger.info("精确匹配到菜谱: %s, 是否为汤: %s", recipe.get("name"), _is_soup(recipe))
-                if not recipe_id or recipe_id in seen_ids:
+                exact_only = [r for r in matches if self._is_exact_name_match(r.get("name") or "", dish_clean)]
+                if not exact_only:
+                    logger.debug("未精确匹配到（需名称完全一致）: %s", dish_name)
                     continue
-                seen_ids.add(recipe_id)
-                if _is_soup(recipe):
+                recipe = self._select_best_match(exact_only, dish_name)
+                if not recipe:
+                    continue
+                rid = recipe.get("id")
+                rname = self._normalize_dish_name(recipe.get("name") or "")
+                if rid in seen_ids or rname in seen_names:
+                    continue
+                seen_ids.add(rid)
+                seen_names.add(rname)
+                if self._is_soup_category(recipe):
                     exact_soups.append(recipe)
+                    logger.info("精确匹配汤品: %s", recipe.get("name"))
                 else:
                     exact_dishes.append(recipe)
+                    logger.info("精确匹配菜品: %s", recipe.get("name"))
 
-        # 2. 剩余需要补足的数量
+        # 2. 计算剩余需求
         remaining_dish_n = max(0, dish_n - len(exact_dishes))
         remaining_soup_n = max(0, soup_n - len(exact_soups))
+        logger.info(
+            "需求: 菜%d/%d, 汤%d/%d | 精确匹配: 菜%d, 汤%d",
+            len(exact_dishes), dish_n, len(exact_soups), soup_n,
+            len(exact_dishes), len(exact_soups),
+        )
 
-        # 3. 补足菜：语义检索，排除已选且排除「汤与粥」分类
+        # 3. 补足菜品（多取一些形成候选池，供 LLM 均衡挑选）
         dishes = list(exact_dishes)
+        pool_dish_n = max(remaining_dish_n * 2, 8)
         if remaining_dish_n > 0:
-            semantic_query = " ".join(vague_preferences) if vague_preferences else (query or "家常菜")
-            fetch_n = max(remaining_dish_n * 4, 20) if avoid else remaining_dish_n
-            candidates = self.search_recipes(
+            semantic_query = self._build_dish_query(query, vague_preferences)
+            dish_candidates = self._fetch_dish_candidates(
                 query=semantic_query,
-                n_results=fetch_n,
+                n_needed=pool_dish_n,
                 min_similarity=min_similarity,
-                dedupe_by_name=True,
+                seen_ids=seen_ids,
+                seen_names=seen_names,
+                avoid_keywords=avoid_keywords,
             )
-            for r in candidates:
-                if len(dishes) >= dish_n:
-                    break
-                rid = r.get("id")
-                if not rid or rid in seen_ids or _is_soup(r) or _avoid_filter(r):
-                    continue
-                seen_ids.add(rid)
-                dishes.append(r)
+            selected = self._select_balanced_dishes(
+                candidates=dish_candidates,
+                n_needed=pool_dish_n,
+                seen_ids=seen_ids,
+                seen_names=seen_names,
+            )
+            dishes.extend(selected)
 
-        # 4. 补足汤：语义检索「汤 粥」后只保留 category 为「汤与粥」的
+        # 4. 补足汤品（多取一些形成候选池）
         soups = list(exact_soups)
+        pool_soup_n = max(remaining_soup_n * 2, 6)
         if remaining_soup_n > 0:
-            soup_query = " ".join(vague_preferences) if vague_preferences else ""
-            soup_query = (soup_query + " 汤 粥").strip() or "汤 粥"
-            fetch_n = max(remaining_soup_n * 4, 20) if avoid else remaining_soup_n
-            candidates = self.search_recipes(
-                query=soup_query,
-                n_results=fetch_n,
+            soup_candidates = self._fetch_soup_candidates(
+                vague_preferences=vague_preferences,
+                n_needed=pool_soup_n,
                 min_similarity=min_similarity,
-                dedupe_by_name=True,
+                seen_ids=seen_ids,
+                seen_names=seen_names,
+                avoid_keywords=avoid_keywords,
             )
-            for r in candidates:
-                if len(soups) >= soup_n:
-                    break
-                rid = r.get("id")
-                if not rid or rid in seen_ids or not _is_soup(r) or _avoid_filter(r):
-                    continue
-                seen_ids.add(rid)
-                soups.append(r)
+            for r in soup_candidates:
+                self._add_if_not_seen(r, soups, seen_ids, seen_names)
 
-        return dishes + soups
+        # 5. 按荤/素/汤拆成三个列表返回，供 LLM 分类型均衡挑选
+        dishes_meat = [r for r in dishes if self._is_meat_category(r)]
+        dishes_veg = [r for r in dishes if self._is_vegetarian_category(r)]
+        dishes_other = [r for r in dishes if r not in dishes_meat and r not in dishes_veg]
+        result = {
+            "dishes_meat": dishes_meat,
+            "dishes_veg": dishes_veg,
+            "soups": soups,
+        }
+        if dishes_other:
+            result["dishes_veg"] = result["dishes_veg"] + dishes_other
+        logger.info(
+            "搜索完成: 荤%d 素%d 汤%d, 耗时%.2fms",
+            len(result["dishes_meat"]), len(result["dishes_veg"]), len(result["soups"]),
+            (time.time() - start_time) * 1000,
+        )
+        return result
 
     def get_recipe_by_id(self, recipe_id: str) -> Optional[Dict]:
         """
